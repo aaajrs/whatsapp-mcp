@@ -3,6 +3,82 @@ import type { ConsentDescription } from "@cloudflare/workers-oauth-provider"
 
 import { escapeHtml, page } from "../page"
 import { type Lang, TEXT } from "../text"
+import type { ChatSummary } from "../store/archive"
+import { CHAT_FIELD } from "./chat-permissions"
+
+const scopedText = {
+  en: {
+    filter: "Filter by chat name or ID",
+    scope: "Select the chats and permissions for this connection.",
+    none: "No access",
+    read: "Read only",
+    write: "Read and send",
+    transcribe: "Read and transcribe with Cloudflare AI",
+    manage: "Manage chat grants",
+    invalid: "Select at least one valid chat and mode, then try again.",
+    empty: "No chat grants.",
+    revoke: "Revoke",
+    next: "Next page",
+    auth: "This app can access the chats you select below.",
+  },
+  pt: {
+    filter: "Buscar por nome ou ID do chat",
+    scope: "Escolha os chats e as permissões desta conexão.",
+    none: "Sem acesso",
+    read: "Somente leitura",
+    write: "Leitura e envio",
+    transcribe: "Leitura e transcrição com IA da Cloudflare",
+    manage: "Gerenciar autorizações por chat",
+    invalid: "Escolha pelo menos um chat com um modo válido e tente novamente.",
+    empty: "Nenhuma autorização por chat.",
+    revoke: "Revogar",
+    next: "Próxima página",
+    auth: "Este aplicativo pode acessar os chats que você selecionar abaixo.",
+  },
+} as const
+
+export function invalidChatSelection(lang: Lang): string {
+  return scopedText[lang].invalid
+}
+
+function chatFields(lang: Lang, chats: readonly ChatSummary[], canTranscribe: boolean): string {
+  const text = scopedText[lang]
+  return `
+    <p>${text.scope}</p>
+    <label for="chat-filter">${text.filter}</label>
+    <input id="chat-filter" type="search" autocomplete="off">
+    <div id="chat-permissions" style="max-height:45vh;overflow:auto">
+      ${chats
+        .map(
+          (chat, i) => `
+        <div data-chat style="padding:.5rem 0">
+          <label for="chat-${i}">${escapeHtml(chat.name ?? chat.jid)} <small>${escapeHtml(chat.jid)}</small></label>
+          <select id="chat-${i}" name="${CHAT_FIELD}${escapeHtml(chat.jid)}">
+            <option value="">${text.none}</option>
+            <option value="read_only">${text.read}</option>
+            <option value="read_write">${text.write}</option>
+            ${canTranscribe ? `<option value="read_transcribe">${text.transcribe}</option>` : ""}
+          </select>
+        </div>`,
+        )
+        .join("")}
+    </div>`
+}
+
+const filterScript = `<script>
+  const filter = document.querySelector("#chat-filter")
+  const choices = document.querySelector("#chat-permissions")
+  const normalize = (text) => text.normalize("NFD").replace(/\\p{M}/gu, "").toLowerCase()
+  function filterChoices() {
+    const query = normalize(filter.value.trim())
+    for (const row of choices.querySelectorAll("[data-chat]")) {
+      row.hidden = !row.querySelector("select").value &&
+        !normalize(row.querySelector("label").textContent).includes(query)
+    }
+  }
+  filter.addEventListener("input", filterChoices)
+  choices.addEventListener("change", filterChoices)
+</script>`
 
 type Message = keyof (typeof TEXT)["en"]["auth"]
 type Values = Record<string, string>
@@ -61,8 +137,10 @@ export function consentPage(options: {
   accountId: string
   details: ConsentDescription
   handle: string
+  chats?: readonly ChatSummary[] | undefined
+  canTranscribe?: boolean | undefined
 }): string {
-  const { lang, accountId, details, handle } = options
+  const { lang, accountId, details, handle, chats, canTranscribe } = options
   const origin = details.clientDomain
     ? say(lang, "publishedBy", { domain: details.clientDomain })
     : say(lang, "selfRegistered")
@@ -75,11 +153,12 @@ export function consentPage(options: {
   <section class="hero">
     <div>
       <h1>${say(lang, "allowTitle", { client: details.clientName })}</h1>
-      <p class="lead">${say(lang, "allowLead", { account: accountId })}</p>
+      <p class="lead">${chats ? scopedText[lang].auth : say(lang, "allowLead", { account: accountId })}</p>
       <p class="note">${origin} ${say(lang, "sendsTo", { host: details.redirectHost })}</p>
       ${details.redirectIsLoopback ? `<p class="detail">${say(lang, "loopback")}</p>` : ""}
       <form method="post" class="form">
         <input type="hidden" name="handle" value="${escapeHtml(handle)}">
+        ${chats ? chatFields(lang, chats, Boolean(canTranscribe)) : ""}
         <div class="actions">
           <button class="primary" name="decision" value="approve" type="submit">${say(lang, "allow")}</button>
           <button class="secondary" name="decision" value="deny" type="submit">${say(lang, "deny")}</button>
@@ -88,6 +167,40 @@ export function consentPage(options: {
     </div>
     ${viewfinder("qr", `<span class="monogram" aria-hidden="true">${escapeHtml(initial)}</span>`)}
   </section>`,
+    scripts: chats ? filterScript : "",
+  })
+}
+
+export function chatGrantsPage(
+  lang: Lang,
+  accountId: string,
+  grants: readonly { id: string; clientId: string; createdAt: number }[],
+  cursor?: string,
+): string {
+  const text = scopedText[lang]
+  const date = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeZone: "UTC" })
+  return page({
+    lang,
+    accountId,
+    title: text.manage,
+    main: `<section class="hero"><div>
+      <h1>${text.manage}</h1>
+      ${
+        grants.length === 0
+          ? `<p>${text.empty}</p>`
+          : grants
+              .map(
+                (grant) => `
+        <form method="post" class="form">
+          <p>${escapeHtml(grant.clientId)} · ${date.format(grant.createdAt * 1000)}</p>
+          <input type="hidden" name="grant" value="${escapeHtml(grant.id)}">
+          <button type="submit" class="secondary">${text.revoke}</button>
+        </form>`,
+              )
+              .join("")
+      }
+      ${cursor ? `<a href="?cursor=${encodeURIComponent(cursor)}">${text.next}</a>` : ""}
+    </div></section>`,
   })
 }
 

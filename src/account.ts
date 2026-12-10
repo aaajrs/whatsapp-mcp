@@ -28,7 +28,7 @@ import type { Identity } from "./store/names"
 import { fetchWaWebVersion } from "./wa-version"
 import { type ContactName, removeContact, resolveAddress, saveContact } from "./whatsapp/contacts"
 import { decodeRaw, type KeyedMessage } from "./whatsapp/raw"
-import { readScopedMedia, type MediaPolicy } from "./whatsapp/media-read"
+import { readScopedMedia, type MediaPolicy, type MediaPurpose } from "./whatsapp/media-read"
 import { parseMediaPolicy } from "./whatsapp/media-policy"
 import { reserveMediaAttempt } from "./whatsapp/media-budget"
 import { captureRecruitmentTest } from "./whatsapp/recruitment-test"
@@ -244,19 +244,49 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async transcribeAudio(chat: string, messageId: string) {
-    const ai = this.env.AI
-    if (!ai) throw new Error("TRANSCRIPTION_DISABLED")
     const me = this.status().me
     if (!me) throw new Error("WHATSAPP_DISCONNECTED")
     const selfChat = this.resolveChat(me)
     if (this.resolveChat(chat) !== selfChat) throw new Error("OUT_OF_SCOPE")
-    const voicePolicy = {
-      groupJid: selfChat,
-      ownerJids: [me, selfChat],
-      maxBytes: 2 * 1024 * 1024,
-      notBefore: 0,
-    }
-    const { data } = await this.downloadApprovedMedia(voicePolicy, selfChat, messageId, "voice")
+    return this.transcribeApprovedAudio(
+      {
+        groupJid: selfChat,
+        ownerJids: [me, selfChat],
+        maxBytes: 2 * 1024 * 1024,
+        notBefore: 0,
+      },
+      selfChat,
+      messageId,
+      "voice",
+    )
+  }
+
+  async transcribeGrantedChat(chat: string, messageId: string) {
+    const jid = this.chatTarget(chat, true)
+    const phone = this.archive.phoneJidOf(jid)
+    return this.transcribeApprovedAudio(
+      {
+        groupJid: jid,
+        ownerJids: [],
+        chatAliases: phone ? [phone] : [],
+        maxBytes: 2 * 1024 * 1024,
+        notBefore: 0,
+      },
+      jid,
+      messageId,
+      "delegated-voice",
+    )
+  }
+
+  private async transcribeApprovedAudio(
+    policy: MediaPolicy,
+    jid: string,
+    messageId: string,
+    purpose: MediaPurpose,
+  ) {
+    const ai = this.env.AI
+    if (!ai) throw new Error("TRANSCRIPTION_DISABLED")
+    const { data } = await this.downloadApprovedMedia(policy, jid, messageId, purpose)
     let transcript: string
     try {
       const result = await ai.run("@cf/openai/whisper-large-v3-turbo", {
@@ -267,23 +297,24 @@ export class WhatsAppAccount extends DurableObject<Env> {
     } catch {
       throw new Error("TRANSCRIPTION_FAILED")
     }
-    if (this.archive.getMessage(selfChat, messageId)?.deleted !== false)
+    if (this.archive.getMessage(jid, messageId)?.deleted !== false)
       throw new Error("MEDIA_UNAVAILABLE")
-    return { chat: selfChat, message_id: messageId, transcript }
+    return { chat: jid, message_id: messageId, transcript }
   }
 
   private async downloadApprovedMedia(
     policy: MediaPolicy,
     jid: string,
     messageId: string,
-    purpose: "attachment" | "voice" = "attachment",
+    purpose: MediaPurpose = "attachment",
   ) {
     if (this.mediaReadInFlight) throw new Error("MEDIA_BUSY")
     this.mediaReadInFlight = true
     try {
       if (jid !== policy.groupJid) throw new Error("OUT_OF_SCOPE")
       const record = this.archive.getMessage(jid, messageId)
-      if (!record || record.deleted || !record.fromMe) throw new Error("MEDIA_UNAVAILABLE")
+      if (!record || record.deleted || (purpose !== "delegated-voice" && !record.fromMe))
+        throw new Error("MEDIA_UNAVAILABLE")
       const raw = this.rawMessage(jid, messageId)
       return await readScopedMedia(
         policy,
@@ -311,6 +342,13 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return this.archive.listChats(query)
   }
 
+  getGrantableChats(chats: string[]): ChatSummary[] {
+    return chats.flatMap((jid) => {
+      const summary = this.resolveChat(jid) === jid ? this.archive.getChat(jid) : null
+      return summary ? [summary] : []
+    })
+  }
+
   findChats(text: string, limit: number): Match<ChatSummary>[] {
     return this.archive.findChats(text, limit)
   }
@@ -319,28 +357,35 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return this.archive.findPeople(text, limit)
   }
 
-  getMessages(query: MessageQuery): ArchivedMessage[] {
+  getMessages(query: MessageQuery, exactChat = false): ArchivedMessage[] {
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
     return this.archive.getMessages({
       ...query,
-      chatJid: this.resolveChat(query.chatJid),
+      chatJid: this.chatTarget(query.chatJid, exactChat),
       senderJid,
     })
   }
 
-  getMessageContext(chatJid: string, id: string, around: number): ArchivedMessage[] {
-    return this.archive.getMessageContext(this.resolveChat(chatJid), id, around)
+  getMessageContext(
+    chatJid: string,
+    id: string,
+    around: number,
+    exactChat = false,
+  ): ArchivedMessage[] {
+    return this.archive.getMessageContext(this.chatTarget(chatJid, exactChat), id, around)
   }
 
-  searchMessages(query: SearchQuery): SearchHit[] {
-    const chatJid = query.chatJid === undefined ? undefined : this.resolveChat(query.chatJid)
+  searchMessages(query: SearchQuery, exactChat = false): SearchHit[] {
+    if (exactChat && !query.chatJid) throw new Error("CHAT_ACCESS_DENIED")
+    const chatJid =
+      query.chatJid === undefined ? undefined : this.chatTarget(query.chatJid, exactChat)
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
     return this.archive.searchMessages({ ...query, chatJid, senderJid })
   }
 
-  async send(request: SendRequest): Promise<SendResult> {
+  async send(request: SendRequest, exactChat = false): Promise<SendResult> {
     const socket = this.connectedSocket()
-    const chatJid = this.resolveChat(request.to)
+    const chatJid = this.chatTarget(request.to, exactChat)
     const mentions = (request.mentions ?? []).map((jid) => this.resolveChat(jid))
     const requestKey =
       request.idempotencyKey ??
@@ -603,6 +648,12 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   private resolveChat(to: string): string {
     return resolveAddress(this.archive, to)
+  }
+
+  private chatTarget(to: string, exact: boolean): string {
+    const jid = this.resolveChat(to)
+    if (exact && (jid !== to || !this.archive.getChat(jid))) throw new Error("CHAT_ACCESS_DENIED")
+    return jid
   }
 
   // Edits, reactions, receipts and history requests must reference the key with

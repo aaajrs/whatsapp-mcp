@@ -9,8 +9,9 @@ import {
   type OAuthResourceAuth,
 } from "@cloudflare/workers-oauth-provider"
 
-import { serveMcp } from "../mcp/handler"
+import { serveMcp, serveScopedMcp } from "../mcp/handler"
 import { type AuthConfig, allowsApiKey } from "./config"
+import { SCOPED_SCOPE, ScopedGrant, scopedOwner } from "./chat-permissions"
 import { sameSecret } from "./secret"
 import { readAuthConfig } from "./config"
 import { eventDigest, type EventAuthority } from "../mcp/recruitment-events"
@@ -30,27 +31,39 @@ export interface AccountOAuth {
 const MAX_CACHED = 64
 const cache = new Map<string, AccountOAuth>()
 
-export function accountOAuth(origin: string, accountId: string, config: AuthConfig): AccountOAuth {
-  const key = `${origin} ${accountId}`
+export function accountOAuth(
+  origin: string,
+  accountId: string,
+  config: AuthConfig,
+  scoped = false,
+): AccountOAuth {
+  const key = `${origin} ${accountId} ${scoped}`
   let entry = cache.get(key)
   if (!entry) {
     if (cache.size >= MAX_CACHED) cache.clear()
-    entry = build(origin, accountId, config)
+    entry = build(origin, accountId, config, scoped)
     cache.set(key, entry)
   }
   return entry
 }
 
-function build(origin: string, accountId: string, config: AuthConfig): AccountOAuth {
-  const issuer = `${origin}/accounts/${accountId}`
+function build(
+  origin: string,
+  accountId: string,
+  config: AuthConfig,
+  scoped: boolean,
+): AccountOAuth {
+  const accountPath = `/accounts/${accountId}${scoped ? "/scoped" : ""}`
+  const issuer = origin + accountPath
   const resourceUrl = `${issuer}/mcp`
+  const scope = scoped ? SCOPED_SCOPE : SCOPE
 
   const authorization = new OAuthAuthorizationServer<Env>({
     issuer,
     resources: [resourceUrl],
     clientIdMetadataDocumentEnabled: true,
-    clientRegistrationEndpoint: `/accounts/${accountId}/oauth/register`,
-    scopesSupported: [SCOPE, "offline_access"],
+    clientRegistrationEndpoint: `${accountPath}/oauth/register`,
+    scopesSupported: [scope, "offline_access"],
     // A connector expires after 30 days without use.
     refreshTokenIdleTTL: 30 * 24 * 60 * 60,
   })
@@ -60,18 +73,27 @@ function build(origin: string, accountId: string, config: AuthConfig): AccountOA
       resource: resourceUrl,
       authorization_servers: [issuer],
       bearer_methods_supported: ["header"],
-      resource_name: `WhatsApp (${accountId})`,
+      resource_name: scoped ? `WhatsApp chats (${accountId})` : `WhatsApp (${accountId})`,
     },
-    requiredScopes: [SCOPE],
+    requiredScopes: [scope],
     validateToken: (env) => async (audience, token) => {
-      if (allowsApiKey(config.mode) && (await sameSecret(token, config.secret))) {
+      if (!scoped && allowsApiKey(config.mode) && (await sameSecret(token, config.secret))) {
         return { props: { accountId }, audience, scope: [SCOPE] }
       }
-      return authorization.validateToken<AccessProps>(audience, token, env)
+      if (!scoped) return authorization.validateToken<AccessProps>(audience, token, env)
+      const validated = await authorization.validateToken<unknown>(audience, token, env)
+      if (!validated || validated.userId !== scopedOwner(accountId)) return null
+      const grant = ScopedGrant.safeParse(validated.props)
+      if (!grant.success || grant.data.accountId !== accountId) return null
+      return { ...validated, props: grant.data }
     },
     handler: {
       fetch(request, env, ctx) {
-        if (!ctx.auth.scope.includes(SCOPE)) return insufficientScope(ctx.auth, [SCOPE])
+        if (!ctx.auth.scope.includes(scope)) return insufficientScope(ctx.auth, [scope])
+        if (scoped) {
+          const grant = ScopedGrant.parse(ctx.props)
+          return serveScopedMcp(request, env, ctx, accountId, grant.permissions)
+        }
         return serveMcp(request, env, ctx, accountId, ctx.auth)
       },
     },

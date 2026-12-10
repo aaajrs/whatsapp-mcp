@@ -6,7 +6,10 @@ export interface MediaPolicy {
   ownerJids: readonly string[]
   maxBytes: number
   notBefore: number
+  chatAliases?: readonly string[]
 }
+
+export type MediaPurpose = "attachment" | "voice" | "delegated-voice"
 
 type Content = Record<string, unknown>
 export interface MediaRecord {
@@ -164,7 +167,7 @@ export async function readScopedMedia(
   raw: MediaEnvelope | null,
   download: (directPath: string, maxEncryptedBytes: number) => Promise<Uint8Array>,
   current: () => MediaRecord | null,
-  purpose: "attachment" | "voice" = "attachment",
+  purpose: MediaPurpose = "attachment",
 ): Promise<MediaResult> {
   if (!policy) fail("MEDIA_DISABLED")
   if (
@@ -182,22 +185,29 @@ export async function readScopedMedia(
       item.id !== requested.message_id
     )
       fail("OUT_OF_SCOPE")
-    if (!item.fromMe || (item.senderJid !== null && !policy.ownerJids.includes(item.senderJid)))
+    if (
+      purpose !== "delegated-voice" &&
+      (!item.fromMe || (item.senderJid !== null && !policy.ownerJids.includes(item.senderJid)))
+    )
       fail("NOT_OWNER")
     if (!Number.isFinite(item.sentAt) || item.sentAt < policy.notBefore) fail("BEFORE_ACTIVATION")
   }
   authorized(record)
-  if (
-    !raw?.key ||
-    (raw.key.remoteJid !== requested.chat &&
-      !(purpose === "voice" && raw.key.remoteJid && policy.ownerJids.includes(raw.key.remoteJid))) ||
-    raw.key.id !== requested.message_id ||
-    raw.key.fromMe !== true
-  )
+  const aliases = purpose === "voice" ? policy.ownerJids : (policy.chatAliases ?? [])
+  const rawChat = raw?.key?.remoteJid
+  const chatMatches = rawChat === requested.chat || (rawChat && aliases.includes(rawChat))
+  const expectedFromMe = purpose === "delegated-voice" ? record?.fromMe : true
+  const fromMeMatches =
+    expectedFromMe === true ? raw?.key?.fromMe === true : raw?.key?.fromMe !== true
+  if (!raw?.key || !chatMatches || raw.key.id !== requested.message_id || !fromMeMatches)
     fail(`IDENTITY_MISMATCH ${JSON.stringify(mediaIdentityDiagnostics(policy, requested, raw))}`)
-  for (const author of [raw.key.participant, raw.participant]) {
-    if (author && !policy.ownerJids.includes(author))
-      fail(`IDENTITY_MISMATCH ${JSON.stringify(mediaIdentityDiagnostics(policy, requested, raw))}`)
+  if (purpose !== "delegated-voice") {
+    for (const author of [raw.key.participant, raw.participant]) {
+      if (author && !policy.ownerJids.includes(author))
+        fail(
+          `IDENTITY_MISMATCH ${JSON.stringify(mediaIdentityDiagnostics(policy, requested, raw))}`,
+        )
+    }
   }
   // Check the outer WebMessageInfo, not only the nested media context. These
   // fields survive archive protobuf encoding independently of contextInfo.
@@ -219,19 +229,28 @@ export async function readScopedMedia(
   const fields = Object.keys(content).filter((k) => content[k] != null)
   const kinds = fields.filter((k) => k !== "messageContextInfo")
   const sidecar = content.messageContextInfo
-  const safeSidecar = sidecar == null || (
-    object(sidecar) && !Array.isArray(sidecar) &&
-    Object.keys(sidecar).filter((k) => sidecar[k] != null).every((k) => [
-      "deviceListMetadata", "deviceListMetadataVersion", "messageSecret",
-      "paddingBytes", "reportingTokenVersion",
-    ].includes(k))
-  )
+  const safeSidecar =
+    sidecar == null ||
+    (object(sidecar) &&
+      !Array.isArray(sidecar) &&
+      Object.keys(sidecar)
+        .filter((k) => sidecar[k] != null)
+        .every((k) =>
+          [
+            "deviceListMetadata",
+            "deviceListMetadataVersion",
+            "messageSecret",
+            "paddingBytes",
+            "reportingTokenVersion",
+          ].includes(k),
+        ))
   // Ordinary transport context is not a content wrapper. Unknown, expiry and
   // sharing-restriction fields remain rejected; no unwrapping or policy change.
   const kind = kinds[0]
-  const supportedKind = purpose === "voice"
-    ? kind === "audioMessage"
-    : kind === "imageMessage" || kind === "documentMessage"
+  const supportedKind =
+    purpose !== "attachment"
+      ? kind === "audioMessage"
+      : kind === "imageMessage" || kind === "documentMessage"
   if (!safeSidecar || kinds.length !== 1 || !kind || !supportedKind)
     fail(`UNSUPPORTED_MESSAGE ${JSON.stringify(mediaShapeDiagnostics(content))}`)
   const media = content[kind]
@@ -240,17 +259,29 @@ export async function readScopedMedia(
   const context = media.contextInfo
   if (object(context) && (context.expiration != null || context.ephemeralSettingTimestamp != null))
     fail("EPHEMERAL_MEDIA")
-  if (purpose === "voice" && object(context) &&
-    (context.limitSharing != null || context.limitSharingV2 != null))
+  if (
+    purpose !== "attachment" &&
+    object(context) &&
+    (context.limitSharing != null || context.limitSharingV2 != null)
+  )
     fail("RESTRICTED_MEDIA")
-  const mime = kind === "audioMessage" && media.mimetype === "audio/ogg; codecs=opus"
-    ? "audio/ogg"
-    : media.mimetype
-  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "application/pdf" && mime !== "audio/ogg")
+  const mime =
+    kind === "audioMessage" && media.mimetype === "audio/ogg; codecs=opus"
+      ? "audio/ogg"
+      : media.mimetype
+  if (
+    mime !== "image/jpeg" &&
+    mime !== "image/png" &&
+    mime !== "application/pdf" &&
+    mime !== "audio/ogg"
+  )
     fail("UNSUPPORTED_TYPE")
   if (kind === "audioMessage" && (mime !== "audio/ogg" || media.ptt !== true))
     fail("UNSUPPORTED_VOICE_NOTE")
-  if ((kind === "audioMessage") !== (mime === "audio/ogg") || (kind === "imageMessage") !== mime.startsWith("image/"))
+  if (
+    (kind === "audioMessage") !== (mime === "audio/ogg") ||
+    (kind === "imageMessage") !== mime.startsWith("image/")
+  )
     fail("MIME_MISMATCH")
   function hasToNumber(value: unknown): value is { toNumber(): unknown } {
     return object(value) && typeof value.toNumber === "function"

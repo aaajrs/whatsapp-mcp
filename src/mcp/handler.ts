@@ -5,7 +5,22 @@ import { z } from "zod"
 import { recruitmentEventAuthority } from "../auth/oauth"
 import { EventError, referralDefinition } from "./recruitment-events"
 
-import { createServer } from "./server"
+import { createScopedServer, createServer } from "./server"
+import type { ChatPermission } from "../auth/chat-permissions"
+
+export function serveScopedMcp(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  accountId: string,
+  permissions: ChatPermission[],
+): Promise<Response> {
+  const account = env.ACCOUNT.getByName(accountId)
+  return createMcpHandler(
+    () => createScopedServer(account, env.TIMEZONE, permissions, Boolean(env.AI)),
+    { route: new URL(request.url).pathname },
+  )(request, env, ctx)
+}
 
 export async function serveMcp(
   request: Request,

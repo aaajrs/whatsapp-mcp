@@ -58,6 +58,23 @@ test('voice notes use the bounded media path and cannot be read as attachments',
   await assert.rejects(read(), /UNSUPPORTED_VOICE_NOTE/);
 });
 
+test('delegated transcription binds incoming voice notes to the approved chat and message', async () => {
+  const ogg = Uint8Array.from([79, 103, 103, 83, 0]);
+  const original = raw();
+  const incoming = archived({
+    key: { ...original.key, fromMe: false, participant: '1001@s.whatsapp.net' },
+    message: { audioMessage: { ...original.message.imageMessage, ptt: true, fileLength: ogg.length, mimetype: 'audio/ogg' } },
+  });
+  const inbound = { ...record, fromMe: false, senderJid: '1001@s.whatsapp.net' };
+  const read = (m = incoming, q = request, c = () => inbound) =>
+    run({ p: { ...policy, ownerJids: [] }, purpose: 'delegated-voice', r: inbound, m, q, c, d: async () => ogg });
+  assert.deepEqual((await read()).data, ogg);
+  await assert.rejects(read(incoming, { ...request, chat: 'other@g.us' }), /OUT_OF_SCOPE/);
+  await assert.rejects(read({ ...incoming, key: { ...incoming.key, remoteJid: 'other@g.us' } }), /IDENTITY_MISMATCH/);
+  await assert.rejects(read({ ...incoming, key: { ...incoming.key, fromMe: true } }), /IDENTITY_MISMATCH/);
+  await assert.rejects(read(incoming, request, () => ({ ...inbound, deleted: true })), /MEDIA_UNAVAILABLE/);
+});
+
 // Exercise the exact archive serialization boundary, using the pinned protobuf.
 // Plain object fixtures alone miss outer-envelope lifecycle metadata.
 import { encodeRaw, decodeRaw } from '../src/whatsapp/raw.ts';
