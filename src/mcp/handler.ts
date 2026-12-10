@@ -79,6 +79,7 @@ export async function serveMcp(
         account,
         env.TIMEZONE,
         parseMediaPolicy(env.MEDIA_POLICY_JSON) !== null,
+        Boolean(env.AI),
       )
       if (accountId === "personal") {
         for (const operation of ["status", "test"] as const)

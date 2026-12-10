@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "whatsapp-mcp",
+  "ai": { "binding": "AI" },
   "main": "src/index.ts",
   "compatibility_date": "2026-10-08",
   // OAuth clients can point the Worker at a metadata URL. This keeps those fetches off private addresses.
