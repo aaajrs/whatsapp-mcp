@@ -28,7 +28,7 @@ import type { Identity } from "./store/names"
 import { fetchWaWebVersion } from "./wa-version"
 import { type ContactName, removeContact, resolveAddress, saveContact } from "./whatsapp/contacts"
 import { decodeRaw, type KeyedMessage } from "./whatsapp/raw"
-import { readScopedMedia } from "./whatsapp/media-read"
+import { readScopedMedia, type MediaPolicy } from "./whatsapp/media-read"
 import { parseMediaPolicy } from "./whatsapp/media-policy"
 import { reserveMediaAttempt } from "./whatsapp/media-budget"
 import { captureRecruitmentTest } from "./whatsapp/recruitment-test"
@@ -127,6 +127,12 @@ async function digest(parts: readonly string[]): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
 
+function encodeMediaBase64(data: Uint8Array): string {
+  let binary = ""
+  for (const byte of data) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+
 export class WhatsAppAccount extends DurableObject<Env> {
   private readonly store = durableKvStore(this.ctx.storage)
   private readonly archive = new Archive(this.ctx.storage)
@@ -218,21 +224,68 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return this.recruitmentEvents.status()
   }
 
-  // No access until a valid, approved private runtime policy is configured.
+  // Serialize bounded downloads across callers sharing this account.
   private mediaReadInFlight = false
 
   async readMessageMedia(chat: string, messageId: string) {
     const policy = parseMediaPolicy(this.env.MEDIA_POLICY_JSON)
     if (!policy) throw new Error("MEDIA_DISABLED")
+    const result = await this.downloadApprovedMedia(policy, this.resolveChat(chat), messageId)
+    const { mimetype } = result
+    if (mimetype === "audio/ogg") throw new Error("UNSUPPORTED_TYPE")
+    return {
+      chat: result.chat,
+      message_id: result.message_id,
+      mimetype,
+      source: result.source,
+      bytes: result.data.byteLength,
+      base64: encodeMediaBase64(result.data),
+    }
+  }
+
+  async transcribeAudio(chat: string, messageId: string) {
+    const ai = this.env.AI
+    if (!ai) throw new Error("TRANSCRIPTION_DISABLED")
+    const me = this.status().me
+    if (!me) throw new Error("WHATSAPP_DISCONNECTED")
+    const selfChat = this.resolveChat(me)
+    if (this.resolveChat(chat) !== selfChat) throw new Error("OUT_OF_SCOPE")
+    const voicePolicy = {
+      groupJid: selfChat,
+      ownerJids: [me, selfChat],
+      maxBytes: 2 * 1024 * 1024,
+      notBefore: 0,
+    }
+    const { data } = await this.downloadApprovedMedia(voicePolicy, selfChat, messageId, "voice")
+    let transcript: string
+    try {
+      const result = await ai.run("@cf/openai/whisper-large-v3-turbo", {
+        audio: encodeMediaBase64(data),
+        vad_filter: true,
+      })
+      transcript = result.text.trim()
+    } catch {
+      throw new Error("TRANSCRIPTION_FAILED")
+    }
+    if (this.archive.getMessage(selfChat, messageId)?.deleted !== false)
+      throw new Error("MEDIA_UNAVAILABLE")
+    return { chat: selfChat, message_id: messageId, transcript }
+  }
+
+  private async downloadApprovedMedia(
+    policy: MediaPolicy,
+    jid: string,
+    messageId: string,
+    purpose: "attachment" | "voice" = "attachment",
+  ) {
     if (this.mediaReadInFlight) throw new Error("MEDIA_BUSY")
     this.mediaReadInFlight = true
     try {
-      const jid = this.resolveChat(chat)
       if (jid !== policy.groupJid) throw new Error("OUT_OF_SCOPE")
       const record = this.archive.getMessage(jid, messageId)
       if (!record || record.deleted || !record.fromMe) throw new Error("MEDIA_UNAVAILABLE")
       const raw = this.rawMessage(jid, messageId)
-      const result = await readScopedMedia(
+      return await readScopedMedia(
         policy,
         { chat: jid, message_id: messageId },
         record,
@@ -247,17 +300,8 @@ export class WhatsAppAccount extends DurableObject<Env> {
           )
         },
         () => this.archive.getMessage(jid, messageId),
+        purpose,
       )
-      let binary = ""
-      for (const byte of result.data) binary += String.fromCharCode(byte)
-      return {
-        chat: result.chat,
-        message_id: result.message_id,
-        mimetype: result.mimetype,
-        source: result.source,
-        bytes: result.data.byteLength,
-        base64: btoa(binary),
-      }
     } finally {
       this.mediaReadInFlight = false
     }
@@ -453,7 +497,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
     // The socket connects on creation; progress arrives as `connection.update`.
     const socket = makeSocket(
       { auth, version },
-      parseMediaPolicy(this.env.MEDIA_POLICY_JSON) !== null,
+      Boolean(this.env.AI) || parseMediaPolicy(this.env.MEDIA_POLICY_JSON) !== null,
     )
     socket.ev.on("connection.update", (update) => this.onConnectionUpdate(update))
     syncArchive(socket, this.archive, {

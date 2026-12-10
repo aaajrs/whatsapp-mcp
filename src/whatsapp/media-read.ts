@@ -37,7 +37,7 @@ export interface MediaEnvelope {
 export interface MediaResult {
   chat: string
   message_id: string
-  mimetype: "image/jpeg" | "image/png" | "application/pdf"
+  mimetype: "image/jpeg" | "image/png" | "application/pdf" | "audio/ogg"
   data: Uint8Array
   source: "downloaded_attachment"
 }
@@ -164,6 +164,7 @@ export async function readScopedMedia(
   raw: MediaEnvelope | null,
   download: (directPath: string, maxEncryptedBytes: number) => Promise<Uint8Array>,
   current: () => MediaRecord | null,
+  purpose: "attachment" | "voice" = "attachment",
 ): Promise<MediaResult> {
   if (!policy) fail("MEDIA_DISABLED")
   if (
@@ -188,7 +189,8 @@ export async function readScopedMedia(
   authorized(record)
   if (
     !raw?.key ||
-    raw.key.remoteJid !== requested.chat ||
+    (raw.key.remoteJid !== requested.chat &&
+      !(purpose === "voice" && raw.key.remoteJid && policy.ownerJids.includes(raw.key.remoteJid))) ||
     raw.key.id !== requested.message_id ||
     raw.key.fromMe !== true
   )
@@ -226,18 +228,30 @@ export async function readScopedMedia(
   )
   // Ordinary transport context is not a content wrapper. Unknown, expiry and
   // sharing-restriction fields remain rejected; no unwrapping or policy change.
-  if (!safeSidecar || kinds.length !== 1 || !["imageMessage", "documentMessage"].includes(kinds[0]!))
+  const kind = kinds[0]
+  const supportedKind = purpose === "voice"
+    ? kind === "audioMessage"
+    : kind === "imageMessage" || kind === "documentMessage"
+  if (!safeSidecar || kinds.length !== 1 || !kind || !supportedKind)
     fail(`UNSUPPORTED_MESSAGE ${JSON.stringify(mediaShapeDiagnostics(content))}`)
-  const media = content[kinds[0]!]
+  const media = content[kind]
   if (!object(media)) fail("MEDIA_UNAVAILABLE")
   if (media.viewOnce === true) fail("VIEW_ONCE")
   const context = media.contextInfo
   if (object(context) && (context.expiration != null || context.ephemeralSettingTimestamp != null))
     fail("EPHEMERAL_MEDIA")
-  const mime = media.mimetype
-  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "application/pdf")
+  if (purpose === "voice" && object(context) &&
+    (context.limitSharing != null || context.limitSharingV2 != null))
+    fail("RESTRICTED_MEDIA")
+  const mime = kind === "audioMessage" && media.mimetype === "audio/ogg; codecs=opus"
+    ? "audio/ogg"
+    : media.mimetype
+  if (mime !== "image/jpeg" && mime !== "image/png" && mime !== "application/pdf" && mime !== "audio/ogg")
     fail("UNSUPPORTED_TYPE")
-  if ((kinds[0] === "imageMessage") !== mime.startsWith("image/")) fail("MIME_MISMATCH")
+  if (kind === "audioMessage" && (mime !== "audio/ogg" || media.ptt !== true))
+    fail("UNSUPPORTED_VOICE_NOTE")
+  if ((kind === "audioMessage") !== (mime === "audio/ogg") || (kind === "imageMessage") !== mime.startsWith("image/"))
+    fail("MIME_MISMATCH")
   function hasToNumber(value: unknown): value is { toNumber(): unknown } {
     return object(value) && typeof value.toNumber === "function"
   }
@@ -274,7 +288,9 @@ export async function readScopedMedia(
       ? starts([255, 216, 255])
       : mime === "image/png"
         ? starts([137, 80, 78, 71, 13, 10, 26, 10])
-        : starts([37, 80, 68, 70, 45])
+        : mime === "audio/ogg"
+          ? starts([79, 103, 103, 83])
+          : starts([37, 80, 68, 70, 45])
   if (!valid) fail("CONTENT_TYPE_MISMATCH")
   authorized(current()) // Catch revocation while download was in progress.
   return {
