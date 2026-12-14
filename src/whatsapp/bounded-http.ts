@@ -25,6 +25,7 @@ type MediaDownloadCode =
   | "MEDIA_CDN_HOST_REJECTED"
   | "MEDIA_CDN_UNAVAILABLE"
   | "MEDIA_CDN_DISCOVERY_FAILED"
+  | "MEDIA_CDN_REDIRECT_REJECTED"
   | "MEDIA_CDN_HTTP_ERROR"
   | "MEDIA_HTTP_FAILED"
   | "MEDIA_NO_HTTP_REQUEST"
@@ -114,8 +115,11 @@ export function createBoundedScope(
         method,
         headers,
         signal: controller.signal,
-        redirect: "error",
+        // Older Workers compatibility dates only support manual and follow.
+        redirect: "manual",
       })
+      if (response.status >= 300 && response.status < 400)
+        throw new MediaDownloadError("MEDIA_CDN_REDIRECT_REJECTED")
       lastError = response.ok
         ? undefined
         : new MediaDownloadError(
@@ -146,7 +150,7 @@ export function createBoundedScope(
         offset += chunk.byteLength
       }
       return { statusCode: response.status, body: result }
-    } catch {
+    } catch (error) {
       close() // Abort the actual fetch; not merely the promise waiting for it.
       if (reader) {
         try {
@@ -155,7 +159,7 @@ export function createBoundedScope(
           /* transport already aborted */
         }
       }
-      return reject("MEDIA_HTTP_FAILED")
+      return reject(error instanceof MediaDownloadError ? error.code : "MEDIA_HTTP_FAILED")
     } finally {
       reader?.releaseLock()
       busy = false

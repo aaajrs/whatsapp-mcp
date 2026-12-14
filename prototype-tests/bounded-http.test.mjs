@@ -17,7 +17,7 @@ test('abort is passed to real transport boundary, not a Promise.race',async()=>{
 test('failure closes scope and forbids retry network I/O',async()=>{let calls=0;const scope=createBoundedScope(path,16,1000,async()=>{calls++;throw new Error('must not leak URL or key')});await assert.rejects(invoke(scope),/^Error: MEDIA_HTTP_FAILED$/);await assert.rejects(invoke(scope),/MEDIA_ABORTED/);assert.equal(calls,1)});
 test('unrelated path and non-HTTPS URL cannot enter media adapter',async()=>{let calls=0;const scope=createBoundedScope(path,16,1000,async()=>{calls++;return new Response()});await assert.rejects(scope.execute('http://mmg.whatsapp.net/media/test','GET',{},null),/MEDIA_REQUEST_REJECTED/);assert.equal(calls,0)});
 test('aggregate successful attempts are bounded',async()=>{let calls=0;const scope=createBoundedScope(path,16,1000,async()=>{calls++;return new Response(new Uint8Array(16))});await invoke(scope);await invoke(scope);await assert.rejects(invoke(scope),/MEDIA_HTTP_FAILED/);assert.equal(calls,3)});
-test('headers and URL are not changed and redirects are prohibited',async()=>{const scope=createBoundedScope(path,16,1000,async(target,init)=>{assert.equal(target,url);assert.equal(init.redirect,'error');assert.equal(init.headers.accept,'x');return new Response(new Uint8Array([1]))});try{await scope.execute(url,'GET',{accept:'x'},null)}finally{scope.close()}});
+test('headers and URL are not changed and redirects are prohibited',async()=>{const scope=createBoundedScope(path,16,1000,async(target,init)=>{assert.equal(target,url);assert.equal(init.redirect,'manual');assert.equal(init.headers.accept,'x');return new Response(new Uint8Array([1]))});try{await scope.execute(url,'GET',{accept:'x'},null)}finally{scope.close()}});
 
 test('only the verified media host is allowed',async()=>{let calls=0;const scope=createBoundedScope(path,16,1000,async()=>{calls++;return new Response()});await assert.rejects(scope.execute('https://untrusted.invalid/media/test','GET',{},null),/MEDIA_CDN_HOST_REJECTED/);assert.equal(calls,0)});
 test('normal sync is unchanged outside a scope and for unrelated paths',async()=>{const originals=[];let bounded=0;const router=createMediaHttpRouter(async()=>{bounded++;return new Response(new Uint8Array([2]))});const execute=router.wrap(async(...args)=>{originals.push(args);return {statusCode:201,body:new Uint8Array([1])}});assert.equal((await execute(url,'GET',{},null)).statusCode,201);await router.run(path,16,async()=>{assert.equal((await execute('https://mmg.whatsapp.net/other','POST',{},new Uint8Array([9]))).statusCode,201);assert.equal((await execute(url,'GET',{},null)).statusCode,200)});assert.equal((await execute(url,'GET',{},null)).statusCode,201);assert.equal(originals.length,3);assert.equal(bounded,1)});
@@ -53,7 +53,7 @@ test('only an exact WhatsApp CDN hostname advertised by the session is added', a
   const fetches = [];
   const router = createMediaHttpRouter(async (target, init) => {
     fetches.push(target);
-    assert.equal(init.redirect, 'error');
+    assert.equal(init.redirect, 'manual');
     return new Response(new Uint8Array([1]));
   });
   const execute = router.wrap(async () => assert.fail('matching path escaped the bound'));
@@ -64,4 +64,15 @@ test('only an exact WhatsApp CDN hostname advertised by the session is added', a
     await assert.rejects(download(untrusted), /MEDIA_CDN_HOST_REJECTED/);
   }
   assert.deepEqual(fetches, [`https://${mirror}${path}`]);
+});
+
+test('redirect responses are rejected without forwarding their destination', async () => {
+  const requests = [];
+  const scope = createBoundedScope(path, 16, 1000, async (target, init) => {
+    assert.equal(init.redirect, 'manual');
+    requests.push(target);
+    return Response.redirect('https://untrusted.invalid/redirected', 307);
+  });
+  await assert.rejects(invoke(scope), /MEDIA_CDN_REDIRECT_REJECTED/);
+  assert.deepEqual(requests, [url]);
 });

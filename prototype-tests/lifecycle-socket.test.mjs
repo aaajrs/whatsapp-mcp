@@ -39,7 +39,7 @@ test('real pinned JS factory + enabled socket: init retry, multi-socket isolatio
   await ca.http.execute(url,'GET',{},null);
   assert.equal(requests.at(-1).init.signal,undefined,'outside scope original sync callback');
   await a.withBoundedMedia(path,16,async()=>{
-   await ca.http.execute(url,'GET',{},null);assert.ok(requests.at(-1).init.signal);assert.equal(requests.at(-1).init.redirect,'error');
+   await ca.http.execute(url,'GET',{},null);assert.ok(requests.at(-1).init.signal);assert.equal(requests.at(-1).init.redirect,'manual');
    await cb.http.execute(url,'GET',{},null);assert.equal(requests.at(-1).init.signal,undefined,'other socket unaffected');
    await ca.http.execute('https://sync.invalid/other','POST',{'x-test':'synthetic'},new Uint8Array([9]));assert.equal(requests.at(-1).init.signal,undefined);assert.equal(requests.at(-1).init.method,'POST');assert.deepEqual(requests.at(-1).init.headers,{'x-test':'synthetic'});assert.deepEqual(requests.at(-1).init.body,new Uint8Array([9]));
   });
