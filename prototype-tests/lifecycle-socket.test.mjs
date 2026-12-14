@@ -44,7 +44,7 @@ test('real pinned JS factory + enabled socket: init retry, multi-socket isolatio
    await ca.http.execute('https://sync.invalid/other','POST',{'x-test':'synthetic'},new Uint8Array([9]));assert.equal(requests.at(-1).init.signal,undefined);assert.equal(requests.at(-1).init.method,'POST');assert.deepEqual(requests.at(-1).init.headers,{'x-test':'synthetic'});assert.deepEqual(requests.at(-1).init.body,new Uint8Array([9]));
   });
   const bounded=requests.find(r=>r.init.signal);assert.equal(bounded.init.signal.aborted,true,'scope releases transport on success');
-  await assert.rejects(a.withBoundedMedia(path,16,async()=>{throw new Error('synthetic failure')}),/synthetic failure/);
+  await assert.rejects(a.withBoundedMedia(path,16,async()=>{throw new Error('synthetic failure')}),/MEDIA_NO_HTTP_REQUEST/);
   await ca.http.execute(url,'GET',{},null);assert.equal(requests.at(-1).init.signal,undefined,'failure restores original callback');
   await Promise.all([a.end(),a.end(),b.end()]);assert.equal(counts.free,2,'client release once');
   const c=makeSocket(config(), true);await settle();assert.equal(counts.init,2);await c.end();assert.equal(counts.free,3);

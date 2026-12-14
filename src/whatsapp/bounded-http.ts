@@ -24,6 +24,7 @@ type MediaDownloadCode =
   | "MEDIA_REQUEST_REJECTED"
   | "MEDIA_CDN_HOST_REJECTED"
   | "MEDIA_CDN_UNAVAILABLE"
+  | "MEDIA_CDN_DISCOVERY_FAILED"
   | "MEDIA_CDN_HTTP_ERROR"
   | "MEDIA_HTTP_FAILED"
   | "MEDIA_NO_HTTP_REQUEST"
@@ -43,6 +44,7 @@ export function createBoundedScope(
   maxBytes: number,
   timeoutMs: number,
   fetcher: typeof fetch = fetch,
+  advertisedHosts: readonly string[] = [],
 ): BoundedScope {
   if (
     !directPath.startsWith("/") ||
@@ -56,6 +58,12 @@ export function createBoundedScope(
   )
     throw new Error("INVALID_MEDIA_LIMITS")
   const path = new URL(directPath, "https://media.invalid").pathname
+  // The session supplies the exact hostnames. Never trust an arbitrary host from the message.
+  const allowedHosts = new Set(["mmg.whatsapp.net"])
+  for (const hostname of advertisedHosts) {
+    const host = hostname.toLowerCase()
+    if (/^(?:[a-z0-9-]+\.)+(?:whatsapp\.net|fbcdn\.net)$/.test(host)) allowedHosts.add(host)
+  }
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   let consumed = 0
@@ -81,7 +89,7 @@ export function createBoundedScope(
   const execute: HttpExecute = async (url, method, headers, body) => {
     if (controller.signal.aborted) return reject("MEDIA_ABORTED")
     const target = new URL(url)
-    if (target.hostname !== "mmg.whatsapp.net") {
+    if (!allowedHosts.has(target.hostname)) {
       close()
       return reject("MEDIA_CDN_HOST_REJECTED")
     }
@@ -173,9 +181,14 @@ export function createMediaHttpRouter(fetcher: typeof fetch = fetch) {
           ? scope.execute(url, method, headers, body)
           : original(url, method, headers, body)
     },
-    async run<T>(directPath: string, maxBytes: number, operation: () => Promise<T>): Promise<T> {
+    async run<T>(
+      directPath: string,
+      maxBytes: number,
+      operation: () => Promise<T>,
+      advertisedHosts: readonly string[] = [],
+    ): Promise<T> {
       if (scope) throw new Error("MEDIA_BUSY")
-      scope = createBoundedScope(directPath, maxBytes, 30_000, fetcher)
+      scope = createBoundedScope(directPath, maxBytes, 30_000, fetcher, advertisedHosts)
       try {
         return await operation()
       } catch {

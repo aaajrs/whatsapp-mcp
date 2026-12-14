@@ -323,10 +323,14 @@ export class WhatsAppAccount extends DurableObject<Env> {
           // The bridge requires the url field even though it downloads by directPath.
           const audio = raw.message?.audioMessage
           if (audio && audio.url == null) audio.url = null
+          const mediaConnection = await socket.refreshMediaConn().catch(() => {
+            throw new MediaDownloadError("MEDIA_CDN_DISCOVERY_FAILED")
+          })
           return socket.withBoundedMedia(
             directPath,
             maxEncryptedBytes,
             async () => new Uint8Array(await socket.downloadMedia(raw, "buffer", {})),
+            mediaConnection.hosts.map(({ hostname }) => hostname),
           )
         },
         () => this.archive.getMessage(jid, messageId),

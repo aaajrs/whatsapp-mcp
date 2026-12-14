@@ -47,3 +47,21 @@ test('expired CDN media remains distinguishable after the bridge redacts its err
     throw new Error('bridge error potentially carrying URLs');
   }), /^Error: MEDIA_CDN_UNAVAILABLE$/);
 });
+
+test('only an exact WhatsApp CDN hostname advertised by the session is added', async () => {
+  const mirror = 'mmx-ds.cdn.whatsapp.net';
+  const fetches = [];
+  const router = createMediaHttpRouter(async (target, init) => {
+    fetches.push(target);
+    assert.equal(init.redirect, 'error');
+    return new Response(new Uint8Array([1]));
+  });
+  const execute = router.wrap(async () => assert.fail('matching path escaped the bound'));
+  const hosts = [mirror.toUpperCase(), 'whatsapp.net.fixture.invalid', 'fixture.invalid'];
+  const download = (host) => router.run(path, 16, () => execute(`https://${host}${path}`, 'GET', {}, null), hosts);
+  assert.equal((await download(mirror)).statusCode, 200);
+  for (const untrusted of ['other.cdn.whatsapp.net', 'fixture.invalid', 'whatsapp.net.fixture.invalid']) {
+    await assert.rejects(download(untrusted), /MEDIA_CDN_HOST_REJECTED/);
+  }
+  assert.deepEqual(fetches, [`https://${mirror}${path}`]);
+});
