@@ -244,21 +244,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async transcribeAudio(chat: string, messageId: string) {
-    const me = this.status().me
-    if (!me) throw new Error("WHATSAPP_DISCONNECTED")
-    const selfChat = this.resolveChat(me)
-    if (this.resolveChat(chat) !== selfChat) throw new Error("OUT_OF_SCOPE")
-    return this.transcribeApprovedAudio(
-      {
-        groupJid: selfChat,
-        ownerJids: [me, selfChat],
-        maxBytes: 2 * 1024 * 1024,
-        notBefore: 0,
-      },
-      selfChat,
-      messageId,
-      "voice",
-    )
+    return this.transcribeGrantedChat(this.resolveChat(chat), messageId)
   }
 
   async transcribeGrantedChat(chat: string, messageId: string) {
