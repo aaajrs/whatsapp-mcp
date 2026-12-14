@@ -31,6 +31,7 @@ import { decodeRaw, type KeyedMessage } from "./whatsapp/raw"
 import { readScopedMedia, type MediaPolicy, type MediaPurpose } from "./whatsapp/media-read"
 import { parseMediaPolicy } from "./whatsapp/media-policy"
 import { reserveMediaAttempt } from "./whatsapp/media-budget"
+import { MediaDownloadError } from "./whatsapp/bounded-http"
 import { captureRecruitmentTest } from "./whatsapp/recruitment-test"
 import { captureRecruitmentIntake } from "./whatsapp/recruitment-intake"
 import { RecruitmentEvents, EventError, type EventAuthority } from "./mcp/recruitment-events"
@@ -308,8 +309,20 @@ export class WhatsAppAccount extends DurableObject<Env> {
         record,
         raw,
         async (directPath, maxEncryptedBytes) => {
-          reserveMediaAttempt(this.ctx.storage)
+          if (this.state !== "open") throw new MediaDownloadError("MEDIA_SOCKET_UNAVAILABLE")
           const socket = this.connectedSocket()
+          try {
+            reserveMediaAttempt(this.ctx.storage)
+          } catch (error) {
+            throw new MediaDownloadError(
+              error instanceof Error && error.message === "MEDIA_RATE_LIMITED"
+                ? "MEDIA_RATE_LIMITED"
+                : "MEDIA_BUDGET_UNAVAILABLE",
+            )
+          }
+          // The bridge requires the url field even though it downloads by directPath.
+          const audio = raw.message?.audioMessage
+          if (audio && audio.url == null) audio.url = null
           return socket.withBoundedMedia(
             directPath,
             maxEncryptedBytes,

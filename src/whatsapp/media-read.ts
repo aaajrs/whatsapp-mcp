@@ -1,4 +1,5 @@
 import { jidNormalizedUser } from "@oxidezap/baileyrs/lib/WABinary/jid-utils.js"
+import { MediaDownloadError } from "./bounded-http"
 
 // Policy is loaded only from the optional private Worker runtime binding.
 export interface MediaPolicy {
@@ -304,7 +305,8 @@ export async function readScopedMedia(
   let data: Uint8Array
   try {
     data = await download(media.directPath, policy.maxBytes + 26)
-  } catch {
+  } catch (error) {
+    if (purpose !== "attachment" && error instanceof MediaDownloadError) throw error
     fail("DOWNLOAD_FAILED")
   }
   if (

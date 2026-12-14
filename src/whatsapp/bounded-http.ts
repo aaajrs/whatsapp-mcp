@@ -9,10 +9,34 @@ export type HttpExecute = (
   headers: Record<string, string>,
   body: Uint8Array | null,
 ) => Promise<HttpReply>
+
+export class MediaDownloadError extends Error {
+  readonly code: MediaDownloadCode
+
+  constructor(code: MediaDownloadCode) {
+    super(code)
+    this.code = code
+  }
+}
+
+type MediaDownloadCode =
+  | "MEDIA_ABORTED"
+  | "MEDIA_REQUEST_REJECTED"
+  | "MEDIA_CDN_HOST_REJECTED"
+  | "MEDIA_CDN_UNAVAILABLE"
+  | "MEDIA_CDN_HTTP_ERROR"
+  | "MEDIA_HTTP_FAILED"
+  | "MEDIA_NO_HTTP_REQUEST"
+  | "MEDIA_BRIDGE_FAILED"
+  | "MEDIA_RATE_LIMITED"
+  | "MEDIA_BUDGET_UNAVAILABLE"
+  | "MEDIA_SOCKET_UNAVAILABLE"
+
 export interface BoundedScope {
   matches(url: string): boolean
   execute: HttpExecute
   close(): void
+  failure(): MediaDownloadError
 }
 export function createBoundedScope(
   directPath: string,
@@ -37,6 +61,12 @@ export function createBoundedScope(
   let consumed = 0
   let requests = 0
   let busy = false
+  let lastError: MediaDownloadError | undefined
+  function reject(code: MediaDownloadCode): never {
+    const error = new MediaDownloadError(code)
+    lastError ??= error
+    throw error
+  }
   const close = () => {
     clearTimeout(timeout)
     controller.abort()
@@ -49,21 +79,25 @@ export function createBoundedScope(
     }
   }
   const execute: HttpExecute = async (url, method, headers, body) => {
-    if (controller.signal.aborted) throw new Error("MEDIA_ABORTED")
+    if (controller.signal.aborted) return reject("MEDIA_ABORTED")
+    const target = new URL(url)
+    if (target.hostname !== "mmg.whatsapp.net") {
+      close()
+      return reject("MEDIA_CDN_HOST_REJECTED")
+    }
     if (
       !matches(url) ||
-      new URL(url).protocol !== "https:" ||
-      new URL(url).hostname !== "mmg.whatsapp.net" ||
-      new URL(url).port !== "" ||
-      new URL(url).username !== "" ||
-      new URL(url).password !== "" ||
+      target.protocol !== "https:" ||
+      target.port !== "" ||
+      target.username !== "" ||
+      target.password !== "" ||
       method !== "GET" ||
-      body !== null ||
+      (body != null && (!(body instanceof Uint8Array) || body.byteLength !== 0)) ||
       busy ||
       ++requests > 3
     ) {
       close()
-      throw new Error("MEDIA_REQUEST_REJECTED")
+      return reject("MEDIA_REQUEST_REJECTED")
     }
     busy = true
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
@@ -74,6 +108,13 @@ export function createBoundedScope(
         signal: controller.signal,
         redirect: "error",
       })
+      lastError = response.ok
+        ? undefined
+        : new MediaDownloadError(
+            response.status === 404 || response.status === 410
+              ? "MEDIA_CDN_UNAVAILABLE"
+              : "MEDIA_CDN_HTTP_ERROR",
+          )
       const declared = response.headers.get("content-length")
       if (declared !== null && (!/^\d+$/.test(declared) || Number(declared) > maxBytes))
         throw new Error("MEDIA_HTTP_SIZE_LIMIT")
@@ -106,13 +147,20 @@ export function createBoundedScope(
           /* transport already aborted */
         }
       }
-      throw new Error("MEDIA_HTTP_FAILED")
+      return reject("MEDIA_HTTP_FAILED")
     } finally {
       reader?.releaseLock()
       busy = false
     }
   }
-  return { matches, execute, close }
+  return {
+    matches,
+    execute,
+    close,
+    failure: () =>
+      lastError ??
+      new MediaDownloadError(requests === 0 ? "MEDIA_NO_HTTP_REQUEST" : "MEDIA_BRIDGE_FAILED"),
+  }
 }
 
 // One router per socket/account. Unrelated sync requests keep the original callback.
@@ -130,6 +178,8 @@ export function createMediaHttpRouter(fetcher: typeof fetch = fetch) {
       scope = createBoundedScope(directPath, maxBytes, 30_000, fetcher)
       try {
         return await operation()
+      } catch {
+        throw scope.failure()
       } finally {
         scope.close()
         scope = null
