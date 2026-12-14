@@ -233,6 +233,11 @@ test(
     const { access_token: ownerToken } = await full.approve({})
     assert.equal((await mcp(scopedPath + "/mcp", ownerToken, "tools/list")).status, 401)
     assert.ok((await mcp(accountPath + "/mcp", ownerToken, "tools/list")).result)
+    const ownerTranscript = await mcp(accountPath + "/mcp", ownerToken, "tools/call", {
+      name: "transcribe_audio",
+      arguments: { chat: privateChat, message_id: "same-id" },
+    })
+    assert.equal(body(ownerTranscript).transcript, "synthetic transcript")
     const inventory = await mcp(scopedPath + "/mcp", token, "tools/list")
     assert.deepEqual(inventory.result.tools.map(({ name }) => name).sort(), [
       "get_message_context",
