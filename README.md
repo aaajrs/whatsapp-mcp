@@ -73,6 +73,23 @@ pi mcp login whatsapp
 
 Scripts and clients that can set a header can skip the browser and send `Authorization: Bearer <SECRET>` instead.
 
+### Share selected chats with an agent
+
+When `AUTH_MODE` is `oauth` or `both`, connect the agent to
+`https://whatsapp-mcp.<your-name>.workers.dev/accounts/personal/scoped/mcp`.
+Enter the Worker password on its sign-in page, then choose a mode for each chat
+you want to share. The OAuth token is issued for this endpoint and the selected chats.
+
+| Mode | What the agent can do in that chat |
+| --- | --- |
+| Read only | Read messages, look up message context and search the chat. |
+| Read and send | Read, search and send text messages. |
+| Read and transcribe | Read, search and transcribe voice notes on demand with Workers AI, when configured. |
+
+The agent can use `list_chats` to see its authorized chats and their modes. To
+remove access, open `/accounts/personal/scoped/grants` on the Worker and revoke
+the connection. To change the selection, revoke it and connect again.
+
 ## What your assistant can do
 
 | Tool                  | What it does                                                    |

@@ -2,8 +2,15 @@ import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-pr
 import { z } from "zod"
 
 import { type AuthConfig, allowsApiKey, allowsOAuth, readAuthConfig } from "./auth/config"
+import { ChatJid, SCOPED_SCOPE, permissionsFromForm, scopedOwner } from "./auth/chat-permissions"
 import { type AccountOAuth, SCOPE, accountOAuth } from "./auth/oauth"
-import { consentPage, failurePage, signInPage } from "./auth/pages"
+import {
+  chatGrantsPage,
+  consentPage,
+  failurePage,
+  invalidChatSelection,
+  signInPage,
+} from "./auth/pages"
 import { bearerToken, sameSecret } from "./auth/secret"
 import { hasSession, sessionCookie } from "./auth/session"
 import { serveMcp } from "./mcp/handler"
@@ -22,7 +29,7 @@ const SendBody = z.object({
 const ACCOUNT_ID = "[a-z0-9-]{1,64}"
 const ACCOUNT_ROUTE = new RegExp(`^/accounts/(${ACCOUNT_ID})(?:/([a-z/]+))?$`)
 const WELL_KNOWN_ROUTE = new RegExp(
-  `^/\\.well-known/(oauth-protected-resource|oauth-authorization-server)/accounts/(${ACCOUNT_ID})(/mcp)?$`,
+  `^/\\.well-known/(oauth-protected-resource|oauth-authorization-server)/accounts/(${ACCOUNT_ID})(/scoped)?(/mcp)?$`,
 )
 
 const REST_METHODS: Record<string, string> = {
@@ -40,17 +47,20 @@ export default {
 
     const wellKnown = WELL_KNOWN_ROUTE.exec(url.pathname)
     if (wellKnown) {
-      const [, document, accountId = "", mcpSuffix] = wellKnown
+      const [, document, accountId = "", scopedSuffix, mcpSuffix] = wellKnown
       const isResource = document === "oauth-protected-resource"
       if (!allowsOAuth(config.mode) || isResource !== Boolean(mcpSuffix)) return notFound()
-      const oauth = accountOAuth(url.origin, accountId, config)
+      const oauth = accountOAuth(url.origin, accountId, config, Boolean(scopedSuffix))
       return (isResource ? oauth.resource : oauth.authorization).fetch(request, env, ctx)
     }
 
     const match = ACCOUNT_ROUTE.exec(url.pathname)
     if (!match) return notFound()
     const [, accountId = "", action = ""] = match
-    const oauth = allowsOAuth(config.mode) ? accountOAuth(url.origin, accountId, config) : null
+    const scoped = action.startsWith("scoped/")
+    const oauth = allowsOAuth(config.mode)
+      ? accountOAuth(url.origin, accountId, config, scoped)
+      : null
 
     switch (action) {
       case "":
@@ -65,13 +75,20 @@ export default {
         if (oauth) return oauth.resource.fetch(request, env, ctx)
         if (!(await hasBearerSecret(request, config))) return unauthorized()
         return serveMcp(request, env, ctx, accountId)
+      case "scoped/mcp":
+        return oauth ? oauth.resource.fetch(request, env, ctx) : notFound()
       case "authorize":
+      case "scoped/authorize":
         if (!oauth) return notFound()
-        return authorize(request, env, config, accountId, oauth)
+        return authorize(request, env, config, accountId, oauth, scoped)
       case "oauth/token":
       case "oauth/register":
+      case "scoped/oauth/token":
+      case "scoped/oauth/register":
         if (!oauth) return notFound()
         return oauth.authorization.fetch(request, env, ctx)
+      case "scoped/grants":
+        return oauth ? manageChatGrants(request, env, config, accountId, oauth) : notFound()
       default:
         return rest(request, env, config, accountId, action)
     }
@@ -158,6 +175,7 @@ async function authorize(
   config: AuthConfig,
   accountId: string,
   oauth: AccountOAuth,
+  scoped: boolean,
 ): Promise<Response> {
   const lang = requestLang(request)
   const url = new URL(request.url)
@@ -172,7 +190,26 @@ async function authorize(
       const details = await api.describeConsent(authRequest)
       const consent = await api.beginConsent(authRequest)
       consent.headers.set("content-type", "text/html; charset=utf-8")
-      const page = consentPage({ lang, accountId, details, handle: consent.handle })
+      const chats = scoped
+        ? (
+            await env.ACCOUNT.getByName(accountId).listChats({
+              limit: -1,
+              offset: 0,
+              type: "all",
+              unreadOnly: false,
+              includeArchived: true,
+            })
+          ).filter(({ jid }) => ChatJid.safeParse(jid).success)
+        : undefined
+      if (scoped) consent.headers.set("cache-control", "no-store")
+      const page = consentPage({
+        lang,
+        accountId,
+        details,
+        handle: consent.handle,
+        chats,
+        canTranscribe: Boolean(env.AI),
+      })
       return new Response(page, { headers: consent.headers })
     }
     if (request.method !== "POST") return methodNotAllowed()
@@ -183,13 +220,31 @@ async function authorize(
       const denied = await api.denyConsent(request, handle)
       return new Response(null, { status: 302, headers: denied.headers })
     }
-    const approved = await api.approveConsent(request, handle, { scope: [SCOPE] })
+    const permissions = scoped ? permissionsFromForm(form) : undefined
+    if (
+      scoped &&
+      (!permissions ||
+        (!env.AI && permissions.some(({ mode }) => mode === "read_transcribe")) ||
+        (
+          await env.ACCOUNT.getByName(accountId).getGrantableChats(
+            permissions.map(({ chat }) => chat),
+          )
+        ).length !== permissions.length)
+    )
+      return html(failurePage(lang, invalidChatSelection(lang)), 400)
+
+    const scope = [scoped ? SCOPED_SCOPE : SCOPE]
+    const approved = await api.approveConsent(request, handle, { scope })
+    const resource = url.origin + `/accounts/${accountId}${scoped ? "/scoped" : ""}/mcp`
+    if (approved.request.resource !== resource)
+      return html(failurePage(lang, "Invalid authorization resource."), 400)
     const { redirectTo } = await api.completeAuthorization({
       request: approved.request,
-      userId: "owner",
+      userId: scoped ? scopedOwner(accountId) : "owner",
       metadata: {},
-      scope: [SCOPE],
-      props: { accountId },
+      scope,
+      props: permissions ? { accountId, permissions } : { accountId },
+      revokeExistingGrants: !scoped,
     })
     approved.headers.set("location", redirectTo)
     return new Response(null, { status: 302, headers: approved.headers })
@@ -204,6 +259,38 @@ async function authorize(
     }
     throw error
   }
+}
+
+async function manageChatGrants(
+  request: Request,
+  env: Env,
+  config: AuthConfig,
+  accountId: string,
+  oauth: AccountOAuth,
+): Promise<Response> {
+  const url = new URL(request.url)
+  const lang = requestLang(request)
+  if (!(await hasSession(request, config.secret))) {
+    if (request.method !== "GET") return unauthorized()
+    return html(signInPage({ lang, accountId, next: url.pathname + url.search }))
+  }
+  const api = oauth.authorization.getOAuthApi(env)
+  const owner = scopedOwner(accountId)
+  if (request.method === "POST") {
+    if (request.headers.get("origin") !== url.origin) return unauthorized()
+    const grant = formText(await request.formData(), "grant")
+    if (!/^[\w-]{1,128}$/.test(grant)) return new Response("Invalid grant", { status: 400 })
+    await api.revokeGrant(grant, owner)
+    return Response.redirect(url.origin + url.pathname, 303)
+  }
+  if (request.method !== "GET") return methodNotAllowed()
+  const grants = await api.listUserGrants(owner, {
+    cursor: url.searchParams.get("cursor") ?? undefined,
+  })
+  const response = html(chatGrantsPage(lang, accountId, grants.items, grants.cursor))
+  response.headers.set("Cache-Control", "no-store")
+  response.headers.set("X-Frame-Options", "DENY")
+  return response
 }
 
 function formText(form: FormData, name: string): string {

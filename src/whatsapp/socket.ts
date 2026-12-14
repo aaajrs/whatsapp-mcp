@@ -6,7 +6,12 @@ import { hostRuntime } from "@oxidezap/baileyrs/lib/Runtime/host.js"
 import { createMediaHttpRouter, redactMediaLog } from "./bounded-http"
 
 export type Socket = WASocket & {
-  withBoundedMedia<T>(directPath: string, maxBytes: number, operation: () => Promise<T>): Promise<T>
+  withBoundedMedia<T>(
+    directPath: string,
+    maxBytes: number,
+    operation: () => Promise<T>,
+    advertisedHosts?: readonly string[],
+  ): Promise<T>
 }
 
 let boundedEngineInitialized = false
@@ -54,8 +59,9 @@ export function makeSocket(config: HostSocketConfig, mediaEnabled = false): Sock
       directPath: string,
       maxBytes: number,
       operation: () => Promise<T>,
+      advertisedHosts?: readonly string[],
     ): Promise<T> {
-      return router.run(directPath, maxBytes, operation)
+      return router.run(directPath, maxBytes, operation, advertisedHosts)
     },
   })
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- same underlying socket; host declarations omit Node-only types
