@@ -8,6 +8,7 @@ import {
 } from "@oxidezap/baileyrs/host"
 import { isBoom } from "@oxidezap/baileyrs/lib/Utils/boom.js"
 import { jidNormalizedUser } from "@oxidezap/baileyrs/lib/WABinary/jid-utils.js"
+import { BufferRuntime } from "@oxidezap/baileyrs/lib/Runtime/buffer.js"
 import { DurableObject } from "cloudflare:workers"
 import { renderSVG } from "uqr"
 import { z } from "zod"
@@ -28,14 +29,16 @@ import type { Identity } from "./store/names"
 import { fetchWaWebVersion } from "./wa-version"
 import { type ContactName, removeContact, resolveAddress, saveContact } from "./whatsapp/contacts"
 import { decodeRaw, type KeyedMessage } from "./whatsapp/raw"
-import { readScopedMedia } from "./whatsapp/media-read"
+import { readScopedMedia, type MediaPolicy, type MediaPurpose } from "./whatsapp/media-read"
 import { parseMediaPolicy } from "./whatsapp/media-policy"
 import { reserveMediaAttempt } from "./whatsapp/media-budget"
+import { MediaDownloadError } from "./whatsapp/bounded-http"
 import { captureRecruitmentTest } from "./whatsapp/recruitment-test"
 import { captureRecruitmentIntake } from "./whatsapp/recruitment-intake"
 import { RecruitmentEvents, EventError, type EventAuthority } from "./mcp/recruitment-events"
 import { recruitmentEventAccess } from "./auth/oauth"
 import { makeSocket, type Socket } from "./whatsapp/socket"
+import { type FileUpload, loadFileUpload } from "./whatsapp/upload"
 import { refreshGroupNames, syncArchive } from "./whatsapp/sync"
 import "./wasm"
 
@@ -125,6 +128,12 @@ async function digest(parts: readonly string[]): Promise<string> {
     new TextEncoder().encode(parts.join("\u0000")),
   )
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("")
+}
+
+function encodeMediaBase64(data: Uint8Array): string {
+  let binary = ""
+  for (const byte of data) binary += String.fromCharCode(byte)
+  return btoa(binary)
 }
 
 export class WhatsAppAccount extends DurableObject<Env> {
@@ -218,46 +227,117 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return this.recruitmentEvents.status()
   }
 
-  // No access until a valid, approved private runtime policy is configured.
+  // Serialize bounded downloads across callers sharing this account.
   private mediaReadInFlight = false
 
   async readMessageMedia(chat: string, messageId: string) {
     const policy = parseMediaPolicy(this.env.MEDIA_POLICY_JSON)
     if (!policy) throw new Error("MEDIA_DISABLED")
+    const result = await this.downloadApprovedMedia(policy, this.resolveChat(chat), messageId)
+    const { mimetype } = result
+    if (mimetype === "audio/ogg") throw new Error("UNSUPPORTED_TYPE")
+    return {
+      chat: result.chat,
+      message_id: result.message_id,
+      mimetype,
+      source: result.source,
+      bytes: result.data.byteLength,
+      base64: encodeMediaBase64(result.data),
+    }
+  }
+
+  async transcribeAudio(chat: string, messageId: string) {
+    return this.transcribeGrantedChat(this.resolveChat(chat), messageId)
+  }
+
+  async transcribeGrantedChat(chat: string, messageId: string) {
+    const jid = this.chatTarget(chat, true)
+    const phone = this.archive.phoneJidOf(jid)
+    return this.transcribeApprovedAudio(
+      {
+        groupJid: jid,
+        ownerJids: [],
+        chatAliases: phone ? [phone] : [],
+        maxBytes: 2 * 1024 * 1024,
+        notBefore: 0,
+      },
+      jid,
+      messageId,
+      "delegated-voice",
+    )
+  }
+
+  private async transcribeApprovedAudio(
+    policy: MediaPolicy,
+    jid: string,
+    messageId: string,
+    purpose: MediaPurpose,
+  ) {
+    const ai = this.env.AI
+    if (!ai) throw new Error("TRANSCRIPTION_DISABLED")
+    const { data } = await this.downloadApprovedMedia(policy, jid, messageId, purpose)
+    let transcript: string
+    try {
+      const result = await ai.run("@cf/openai/whisper-large-v3-turbo", {
+        audio: encodeMediaBase64(data),
+        vad_filter: true,
+      })
+      transcript = result.text.trim()
+    } catch {
+      throw new Error("TRANSCRIPTION_FAILED")
+    }
+    if (this.archive.getMessage(jid, messageId)?.deleted !== false)
+      throw new Error("MEDIA_UNAVAILABLE")
+    return { chat: jid, message_id: messageId, transcript }
+  }
+
+  private async downloadApprovedMedia(
+    policy: MediaPolicy,
+    jid: string,
+    messageId: string,
+    purpose: MediaPurpose = "attachment",
+  ) {
     if (this.mediaReadInFlight) throw new Error("MEDIA_BUSY")
     this.mediaReadInFlight = true
     try {
-      const jid = this.resolveChat(chat)
       if (jid !== policy.groupJid) throw new Error("OUT_OF_SCOPE")
       const record = this.archive.getMessage(jid, messageId)
-      if (!record || record.deleted || !record.fromMe) throw new Error("MEDIA_UNAVAILABLE")
+      if (!record || record.deleted || (purpose !== "delegated-voice" && !record.fromMe))
+        throw new Error("MEDIA_UNAVAILABLE")
       const raw = this.rawMessage(jid, messageId)
-      const result = await readScopedMedia(
+      return await readScopedMedia(
         policy,
         { chat: jid, message_id: messageId },
         record,
         raw,
         async (directPath, maxEncryptedBytes) => {
-          reserveMediaAttempt(this.ctx.storage)
+          if (this.state !== "open") throw new MediaDownloadError("MEDIA_SOCKET_UNAVAILABLE")
           const socket = this.connectedSocket()
+          try {
+            reserveMediaAttempt(this.ctx.storage)
+          } catch (error) {
+            throw new MediaDownloadError(
+              error instanceof Error && error.message === "MEDIA_RATE_LIMITED"
+                ? "MEDIA_RATE_LIMITED"
+                : "MEDIA_BUDGET_UNAVAILABLE",
+            )
+          }
+          // The bridge requires the url field even though it downloads by directPath.
+          const audio = raw.message?.audioMessage
+          if (audio && audio.url == null) audio.url = null
+          const mediaConnection = await socket.refreshMediaConn().catch(() => {
+            throw new MediaDownloadError("MEDIA_CDN_DISCOVERY_FAILED")
+          })
           return socket.withBoundedMedia(
             directPath,
             maxEncryptedBytes,
             async () => new Uint8Array(await socket.downloadMedia(raw, "buffer", {})),
+            mediaConnection.hosts.map(({ hostname }) => hostname),
           )
         },
         () => this.archive.getMessage(jid, messageId),
+        purpose,
       )
-      let binary = ""
-      for (const byte of result.data) binary += String.fromCharCode(byte)
-      return {
-        chat: result.chat,
-        message_id: result.message_id,
-        mimetype: result.mimetype,
-        source: result.source,
-        bytes: result.data.byteLength,
-        base64: btoa(binary),
-      }
     } finally {
       this.mediaReadInFlight = false
     }
@@ -265,6 +345,13 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   listChats(query: ChatListQuery): ChatSummary[] {
     return this.archive.listChats(query)
+  }
+
+  getGrantableChats(chats: string[]): ChatSummary[] {
+    return chats.flatMap((jid) => {
+      const summary = this.resolveChat(jid) === jid ? this.archive.getChat(jid) : null
+      return summary ? [summary] : []
+    })
   }
 
   findChats(text: string, limit: number): Match<ChatSummary>[] {
@@ -275,28 +362,35 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return this.archive.findPeople(text, limit)
   }
 
-  getMessages(query: MessageQuery): ArchivedMessage[] {
+  getMessages(query: MessageQuery, exactChat = false): ArchivedMessage[] {
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
     return this.archive.getMessages({
       ...query,
-      chatJid: this.resolveChat(query.chatJid),
+      chatJid: this.chatTarget(query.chatJid, exactChat),
       senderJid,
     })
   }
 
-  getMessageContext(chatJid: string, id: string, around: number): ArchivedMessage[] {
-    return this.archive.getMessageContext(this.resolveChat(chatJid), id, around)
+  getMessageContext(
+    chatJid: string,
+    id: string,
+    around: number,
+    exactChat = false,
+  ): ArchivedMessage[] {
+    return this.archive.getMessageContext(this.chatTarget(chatJid, exactChat), id, around)
   }
 
-  searchMessages(query: SearchQuery): SearchHit[] {
-    const chatJid = query.chatJid === undefined ? undefined : this.resolveChat(query.chatJid)
+  searchMessages(query: SearchQuery, exactChat = false): SearchHit[] {
+    if (exactChat && !query.chatJid) throw new Error("CHAT_ACCESS_DENIED")
+    const chatJid =
+      query.chatJid === undefined ? undefined : this.chatTarget(query.chatJid, exactChat)
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
     return this.archive.searchMessages({ ...query, chatJid, senderJid })
   }
 
-  async send(request: SendRequest): Promise<SendResult> {
+  async send(request: SendRequest, exactChat = false): Promise<SendResult> {
     const socket = this.connectedSocket()
-    const chatJid = this.resolveChat(request.to)
+    const chatJid = this.chatTarget(request.to, exactChat)
     const mentions = (request.mentions ?? []).map((jid) => this.resolveChat(jid))
     const requestKey =
       request.idempotencyKey ??
@@ -311,6 +405,47 @@ export class WhatsAppAccount extends DurableObject<Env> {
     if (!id) throw new Error("WhatsApp did not return a message id")
     this.archive.rememberSend(requestKey, id)
     return { chatJid, id, deduplicated: false }
+  }
+
+  private fileSendInFlight = false
+
+  async sendFile(request: FileUpload & { to: string }, exactChat = false): Promise<SendResult> {
+    const chatJid = this.chatTarget(request.to, exactChat)
+    this.connectedSocket()
+    if (this.fileSendInFlight) throw new Error("FILE_SEND_BUSY")
+    this.fileSendInFlight = true
+    try {
+      const { bytes, fileName, mimeType } = await loadFileUpload(request)
+      const checksum = encodeMediaBase64(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+      )
+      const requestKey = await digest([
+        JSON.stringify(["file", chatJid, fileName, mimeType, request.caption ?? "", checksum]),
+      ])
+      const previous = this.archive.findSend(requestKey, IMPLICIT_DEDUP_SECONDS)
+      if (previous) return { chatJid, id: previous, deduplicated: true }
+
+      const socket = this.connectedSocket()
+      // The address may have changed in the archive while the file was downloading.
+      if (this.chatTarget(request.to, exactChat) !== chatJid) throw new Error("CHAT_ACCESS_DENIED")
+      let id: string | null | undefined
+      try {
+        const sent = await socket.sendMessage(chatJid, {
+          document: BufferRuntime.from(bytes),
+          fileName,
+          mimetype: mimeType,
+          ...(request.caption ? { caption: request.caption } : {}),
+        })
+        id = sent?.key.id
+      } catch {
+        throw new Error("FILE_SEND_FAILED")
+      }
+      if (!id) throw new Error("FILE_SEND_FAILED")
+      this.archive.rememberSend(requestKey, id)
+      return { chatJid, id, deduplicated: false }
+    } finally {
+      this.fileSendInFlight = false
+    }
   }
 
   async react(chatJid: string, messageId: string, emoji: string): Promise<void> {
@@ -453,7 +588,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
     // The socket connects on creation; progress arrives as `connection.update`.
     const socket = makeSocket(
       { auth, version },
-      parseMediaPolicy(this.env.MEDIA_POLICY_JSON) !== null,
+      Boolean(this.env.AI) || parseMediaPolicy(this.env.MEDIA_POLICY_JSON) !== null,
     )
     socket.ev.on("connection.update", (update) => this.onConnectionUpdate(update))
     syncArchive(socket, this.archive, {
@@ -559,6 +694,12 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   private resolveChat(to: string): string {
     return resolveAddress(this.archive, to)
+  }
+
+  private chatTarget(to: string, exact: boolean): string {
+    const jid = this.resolveChat(to)
+    if (exact && (jid !== to || !this.archive.getChat(jid))) throw new Error("CHAT_ACCESS_DENIED")
+    return jid
   }
 
   // Edits, reactions, receipts and history requests must reference the key with

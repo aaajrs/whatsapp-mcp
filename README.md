@@ -73,6 +73,23 @@ pi mcp login whatsapp
 
 Scripts and clients that can set a header can skip the browser and send `Authorization: Bearer <SECRET>` instead.
 
+### Share selected chats with an agent
+
+When `AUTH_MODE` is `oauth` or `both`, connect the agent to
+`https://whatsapp-mcp.<your-name>.workers.dev/accounts/personal/scoped/mcp`.
+Enter the Worker password on its sign-in page, then choose a mode for each chat
+you want to share. The OAuth token is issued for this endpoint and the selected chats.
+
+| Mode | What the agent can do in that chat |
+| --- | --- |
+| Read only | Read messages, look up message context and search the chat. |
+| Read and send | Read, search and send text messages. |
+| Read and transcribe | Read, search and transcribe voice notes on demand with Workers AI, when configured. |
+
+The agent can use `list_chats` to see its authorized chats and their modes. To
+remove access, open `/accounts/personal/scoped/grants` on the Worker and revoke
+the connection. To change the selection, revoke it and connect again.
+
 ## What your assistant can do
 
 | Tool                  | What it does                                                    |
@@ -85,6 +102,7 @@ Scripts and clients that can set a header can skip the browser and send `Authori
 | `get_message_context` | A message and the conversation around it                        |
 | `search_messages`     | Search all chats by words, ignoring accents and capitals        |
 | `send_message`        | Sends text, as a reply or with mentions, never twice on retries |
+| `send_file`           | Sends an attachment as a WhatsApp document, with an optional caption |
 | `react_to_message`    | Adds or removes a reaction                                      |
 | `edit_message`        | Edits a message you sent                                        |
 | `delete_message`      | Deletes a message for everyone                                  |
@@ -97,6 +115,12 @@ Scripts and clients that can set a header can skip the browser and send `Authori
 | `get_profile`         | Someone's name, About text and picture                          |
 
 Tools that send or change something tell your assistant so, and most assistants ask you before using them.
+
+To send a file, attach it in a client that supports MCP file attachments and ask
+the assistant to send it to a specific chat. `send_file` accepts an OpenAI file
+reference up to 8 MiB. Other MCP clients can pass `content_base64` up to 2 MiB
+of decoded data, optionally with `file_name`, `mime_type` and `caption`.
+Scoped connections can only send files to chats granted `read_write`.
 
 ## How it works
 
