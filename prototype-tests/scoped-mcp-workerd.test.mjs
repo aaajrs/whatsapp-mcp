@@ -36,6 +36,16 @@ async function localWorker(t, secret) {
         }
       }
       async send({ to }) { return { chatJid: to, id: "synthetic-send", deduplicated: false } }
+      connectedSocket() {
+        return {
+          async sendMessage(to, content) {
+            if (to !== "${write}" || new TextDecoder().decode(content.document) !== "fixture" ||
+                content.fileName !== "test.txt" || content.mimetype !== "text/plain" ||
+                content.caption !== "Synthetic caption") throw new Error("Unexpected document")
+            return { key: { id: "synthetic-file" } }
+          }
+        }
+      }
       async transcribeGrantedChat(chat, id) { return { chat, message_id: id, transcript: "synthetic transcript" } }
     }
   `,
@@ -232,7 +242,8 @@ test(
     const full = await begin(fullIssuer, origin + accountPath + "/mcp", "whatsapp")
     const { access_token: ownerToken } = await full.approve({})
     assert.equal((await mcp(scopedPath + "/mcp", ownerToken, "tools/list")).status, 401)
-    assert.ok((await mcp(accountPath + "/mcp", ownerToken, "tools/list")).result)
+    const ownerTools = await mcp(accountPath + "/mcp", ownerToken, "tools/list")
+    assert.ok(ownerTools.result.tools.some(({ name }) => name === "send_file"))
     const ownerTranscript = await mcp(accountPath + "/mcp", ownerToken, "tools/call", {
       name: "transcribe_audio",
       arguments: { chat: privateChat, message_id: "same-id" },
@@ -244,6 +255,7 @@ test(
       "get_messages",
       "list_chats",
       "search_messages",
+      "send_file",
       "send_message",
       "transcribe_audio",
     ])
@@ -261,6 +273,26 @@ test(
       body(await call(token, "send_message", { to: write, text: "fixture" })).chatJid,
       write,
     )
+    const fileTool = inventory.result.tools.find(({ name }) => name === "send_file")
+    assert.deepEqual(fileTool._meta["openai/fileParams"], ["file"])
+    const attachment = {
+      file_name: "test.txt",
+      mime_type: "text/plain",
+      content_base64: Buffer.from("fixture").toString("base64"),
+      caption: "Synthetic caption",
+    }
+    assert.deepEqual(body(await call(token, "send_file", { to: write, ...attachment })), {
+      chatJid: write,
+      id: "synthetic-file",
+      deduplicated: false,
+    })
+    assert.equal(
+      body(await call(token, "send_file", { to: write, ...attachment })).deduplicated,
+      true,
+    )
+    for (const to of [read, voice, privateChat]) {
+      denied(await call(token, "send_file", { to, ...attachment }))
+    }
     assert.equal(
       body(await call(token, "transcribe_audio", { chat: voice, message_id: "same-id" })).chat,
       voice,

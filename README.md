@@ -102,6 +102,7 @@ the connection. To change the selection, revoke it and connect again.
 | `get_message_context` | A message and the conversation around it                        |
 | `search_messages`     | Search all chats by words, ignoring accents and capitals        |
 | `send_message`        | Sends text, as a reply or with mentions, never twice on retries |
+| `send_file`           | Sends an attachment as a WhatsApp document, with an optional caption |
 | `react_to_message`    | Adds or removes a reaction                                      |
 | `edit_message`        | Edits a message you sent                                        |
 | `delete_message`      | Deletes a message for everyone                                  |
@@ -114,6 +115,12 @@ the connection. To change the selection, revoke it and connect again.
 | `get_profile`         | Someone's name, About text and picture                          |
 
 Tools that send or change something tell your assistant so, and most assistants ask you before using them.
+
+To send a file, attach it in a client that supports MCP file attachments and ask
+the assistant to send it to a specific chat. `send_file` accepts an OpenAI file
+reference up to 8 MiB. Other MCP clients can pass `content_base64` up to 2 MiB
+of decoded data, optionally with `file_name`, `mime_type` and `caption`.
+Scoped connections can only send files to chats granted `read_write`.
 
 ## How it works
 

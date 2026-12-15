@@ -8,6 +8,7 @@ import {
 } from "@oxidezap/baileyrs/host"
 import { isBoom } from "@oxidezap/baileyrs/lib/Utils/boom.js"
 import { jidNormalizedUser } from "@oxidezap/baileyrs/lib/WABinary/jid-utils.js"
+import { BufferRuntime } from "@oxidezap/baileyrs/lib/Runtime/buffer.js"
 import { DurableObject } from "cloudflare:workers"
 import { renderSVG } from "uqr"
 import { z } from "zod"
@@ -37,6 +38,7 @@ import { captureRecruitmentIntake } from "./whatsapp/recruitment-intake"
 import { RecruitmentEvents, EventError, type EventAuthority } from "./mcp/recruitment-events"
 import { recruitmentEventAccess } from "./auth/oauth"
 import { makeSocket, type Socket } from "./whatsapp/socket"
+import { type FileUpload, loadFileUpload } from "./whatsapp/upload"
 import { refreshGroupNames, syncArchive } from "./whatsapp/sync"
 import "./wasm"
 
@@ -403,6 +405,47 @@ export class WhatsAppAccount extends DurableObject<Env> {
     if (!id) throw new Error("WhatsApp did not return a message id")
     this.archive.rememberSend(requestKey, id)
     return { chatJid, id, deduplicated: false }
+  }
+
+  private fileSendInFlight = false
+
+  async sendFile(request: FileUpload & { to: string }, exactChat = false): Promise<SendResult> {
+    const chatJid = this.chatTarget(request.to, exactChat)
+    this.connectedSocket()
+    if (this.fileSendInFlight) throw new Error("FILE_SEND_BUSY")
+    this.fileSendInFlight = true
+    try {
+      const { bytes, fileName, mimeType } = await loadFileUpload(request)
+      const checksum = encodeMediaBase64(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+      )
+      const requestKey = await digest([
+        JSON.stringify(["file", chatJid, fileName, mimeType, request.caption ?? "", checksum]),
+      ])
+      const previous = this.archive.findSend(requestKey, IMPLICIT_DEDUP_SECONDS)
+      if (previous) return { chatJid, id: previous, deduplicated: true }
+
+      const socket = this.connectedSocket()
+      // The address may have changed in the archive while the file was downloading.
+      if (this.chatTarget(request.to, exactChat) !== chatJid) throw new Error("CHAT_ACCESS_DENIED")
+      let id: string | null | undefined
+      try {
+        const sent = await socket.sendMessage(chatJid, {
+          document: BufferRuntime.from(bytes),
+          fileName,
+          mimetype: mimeType,
+          ...(request.caption ? { caption: request.caption } : {}),
+        })
+        id = sent?.key.id
+      } catch {
+        throw new Error("FILE_SEND_FAILED")
+      }
+      if (!id) throw new Error("FILE_SEND_FAILED")
+      this.archive.rememberSend(requestKey, id)
+      return { chatJid, id, deduplicated: false }
+    } finally {
+      this.fileSendInFlight = false
+    }
   }
 
   async react(chatJid: string, messageId: string, emoji: string): Promise<void> {

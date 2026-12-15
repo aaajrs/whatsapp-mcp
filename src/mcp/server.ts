@@ -6,6 +6,7 @@ import { type ChatPermission, ChatJid, requireChatPermission } from "../auth/cha
 import type { ArchivedMessage, ChatSummary, SearchHit } from "../store/archive"
 import type { Identity } from "../store/names"
 import { formatLocal, parseLocal } from "../time"
+import { fileUploadFields } from "../whatsapp/upload"
 
 type Account = DurableObjectStub<WhatsAppAccount>
 
@@ -17,7 +18,7 @@ Reading comes from the account's archive, which holds what WhatsApp synced at pa
 
 Times are shown in the account's time zone as "YYYY-MM-DD HH:mm". Date filters accept the same format, a bare date, or ISO 8601 with an offset.
 
-Sending is visible to other people and cannot be taken back silently: confirm intent before send_message, edit_message, delete_message or remove_contact unless the user was explicit.`
+Sending is visible to other people and cannot be taken back silently: confirm intent before send_message, send_file, edit_message, delete_message or remove_contact unless the user was explicit.`
 
 // Absent fields only cost the model tokens.
 function withoutNulls<V>(record: Record<string, V | null>): Record<string, V> {
@@ -137,6 +138,34 @@ function presentPerson(
 const READ = { readOnlyHint: true, openWorldHint: false } as const
 const LIVE_READ = { readOnlyHint: true, openWorldHint: true } as const
 
+function registerSendFile(
+  server: McpServer,
+  account: Account,
+  destination: z.ZodString,
+  authorize?: (destination: string) => void,
+): void {
+  server.registerTool(
+    "send_file",
+    {
+      title: "Send a file",
+      description:
+        "Send a file as a WhatsApp document when explicitly requested. Provide either an attachment (up to 8 MiB) or inline Base64 (up to 2 MiB).",
+      inputSchema: z.strictObject({ to: destination, ...fileUploadFields }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      _meta: { "openai/fileParams": ["file"] },
+    },
+    async (input) => {
+      authorize?.(input.to)
+      return json(await account.sendFile(input, authorize !== undefined))
+    },
+  )
+}
+
 export function createScopedServer(
   account: Account,
   timeZone: string,
@@ -248,7 +277,7 @@ export function createScopedServer(
       return json({ results: hits.map((hit) => presentHit(hit, timeZone)) })
     },
   )
-  if (grants.some(({ mode }) => mode === "read_write"))
+  if (grants.some(({ mode }) => mode === "read_write")) {
     server.registerTool(
       "send_message",
       {
@@ -266,6 +295,10 @@ export function createScopedServer(
         return json(await account.send(input, true))
       },
     )
+    registerSendFile(server, account, ChatJid, (jid) =>
+      requireChatPermission(permissions, jid, "write"),
+    )
+  }
   if (transcriptionEnabled && grants.some(({ mode }) => mode === "read_transcribe"))
     server.registerTool(
       "transcribe_audio",
@@ -295,6 +328,7 @@ export function createServer(
   )
   const toUnix = (value: string | undefined) =>
     value === undefined ? undefined : parseLocal(value, timeZone)
+  registerSendFile(server, account, chat)
 
   // Not exposed while the prototype is disabled. Activation expands media access.
   if (mediaEnabled)
